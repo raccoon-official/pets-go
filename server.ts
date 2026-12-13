@@ -137,6 +137,7 @@ function isValidImageUrl(url: string): boolean {
   if (typeof url !== 'string') return false;
   const trimmed = url.trim();
   return (
+    trimmed.startsWith('/api/images/') ||
     trimmed.startsWith('/uploads/') ||
     trimmed.startsWith('/src/assets/images/')
   );
@@ -178,7 +179,30 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true });
 });
 
-// Safe uploaded image serving
+// Serve pet images stored in the database
+app.get('/api/images/:id', (req, res) => {
+  const imageId = req.params.id;
+  if (!/^[a-fA-F0-9-]{36}$/.test(imageId)) {
+    res.status(400).json({ error: 'Invalid image ID.' });
+    return;
+  }
+
+  const row = db
+    .prepare('SELECT mime_type, data FROM product_images WHERE id = ?')
+    .get(imageId) as { mime_type: string; data: Buffer } | undefined;
+
+  if (!row) {
+    res.status(404).json({ error: 'Image not found.' });
+    return;
+  }
+
+  res.setHeader('Content-Type', row.mime_type);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  res.send(row.data);
+});
+
+// Safe legacy uploaded image serving
 app.get('/uploads/:filename', (req, res) => {
   const filename = req.params.filename;
   if (!/^[a-zA-Z0-9_-]+\.(png|jpg|jpeg|webp|gif)$/.test(filename)) {
@@ -293,7 +317,7 @@ app.post('/api/auth/logout', (req, res) => {
   res.json({ ok: true });
 });
 
-// Upload image (Owner only)
+// Upload image directly into the database (Owner only)
 app.post('/api/uploads', requireOwner, upload.single('image'), (req, res) => {
   if (!req.file) {
     res.status(400).json({ error: 'Please select an image file to upload.' });
@@ -306,19 +330,18 @@ app.post('/api/uploads', requireOwner, upload.single('image'), (req, res) => {
     return;
   }
 
-  const filename = `${crypto.randomUUID()}.${detected.ext}`;
-  const destination = path.resolve(UPLOADS_DIR, filename);
-  if (!destination.startsWith(UPLOADS_DIR + path.sep)) {
-    res.status(403).json({ error: 'Invalid upload destination.' });
-    return;
-  }
+  const imageId = crypto.randomUUID();
+  const now = new Date().toISOString();
+  db.prepare(
+    'INSERT INTO product_images (id, mime_type, data, created_at) VALUES (?, ?, ?, ?)'
+  ).run(imageId, detected.mime, req.file.buffer, now);
 
-  fs.writeFileSync(destination, req.file.buffer);
-  res.status(201).json({ url: `/uploads/${filename}` });
+  res.status(201).json({ url: `/api/images/${imageId}` });
 });
 
-// Products
+// Products (always read fresh from database on page load)
 app.get('/api/products', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   const rows = db
     .prepare(
       `SELECT p.*, u.username as creator_username
@@ -432,8 +455,8 @@ app.put('/api/products/:id', requireOwner, (req: AuthenticatedRequest, res) => {
 app.delete('/api/products/:id', requireOwner, (req, res) => {
   const productId = req.params.id;
   const existing = db
-    .prepare('SELECT id FROM products WHERE id = ?')
-    .get(productId);
+    .prepare('SELECT id, image_url FROM products WHERE id = ?')
+    .get(productId) as { id: string; image_url: string } | undefined;
 
   if (!existing) {
     res.status(404).json({ error: 'Product not found.' });
@@ -441,6 +464,20 @@ app.delete('/api/products/:id', requireOwner, (req, res) => {
   }
 
   db.prepare('DELETE FROM products WHERE id = ?').run(productId);
+
+  if (existing.image_url.startsWith('/api/images/')) {
+    const imageId = existing.image_url.slice('/api/images/'.length);
+    const stillUsedByProducts = db
+      .prepare('SELECT 1 FROM products WHERE image_url = ? LIMIT 1')
+      .get(existing.image_url);
+    const stillUsedByOrders = db
+      .prepare('SELECT 1 FROM orders WHERE pet_image = ? LIMIT 1')
+      .get(existing.image_url);
+    if (!stillUsedByProducts && !stillUsedByOrders) {
+      db.prepare('DELETE FROM product_images WHERE id = ?').run(imageId);
+    }
+  }
+
   realtimeHub.broadcastAll({ type: 'product:deleted', productId });
   res.json({ ok: true });
 });

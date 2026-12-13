@@ -144,6 +144,18 @@ export function initDatabase(): void {
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
 
+    CREATE TABLE IF NOT EXISTS product_images (
+      id TEXT PRIMARY KEY,
+      mime_type TEXT NOT NULL,
+      data BLOB NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS app_meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_orders_buyer_id ON orders(buyer_id);
     CREATE INDEX IF NOT EXISTS idx_notifications_user_id ON notifications(user_id, created_at DESC);
   `);
@@ -189,8 +201,18 @@ function seedInitialOwners(): void {
 }
 
 function seedInitialProducts(): void {
+  const alreadySeeded = db
+    .prepare("SELECT value FROM app_meta WHERE key = 'initial_products_seeded'")
+    .get() as { value: string } | undefined;
+  if (alreadySeeded?.value === '1') return;
+
   const countRow = db.prepare('SELECT COUNT(*) as count FROM products').get() as { count: number };
-  if (countRow.count > 0) return;
+  if (countRow.count > 0) {
+    db.prepare(
+      "INSERT OR REPLACE INTO app_meta (key, value) VALUES ('initial_products_seeded', '1')"
+    ).run();
+    return;
+  }
 
   const linux = db.prepare("SELECT id FROM users WHERE username = 'Linux'").get() as
     | { id: string }
@@ -229,18 +251,25 @@ function seedInitialProducts(): void {
     },
   ];
 
-  for (const pet of starterPets) {
-    insertProduct.run(
-      crypto.randomUUID(),
-      pet.name,
-      pet.price,
-      pet.image_url,
-      pet.description,
-      linux.id,
-      now,
-      now
-    );
-  }
+  const seedTx = db.transaction(() => {
+    for (const pet of starterPets) {
+      insertProduct.run(
+        crypto.randomUUID(),
+        pet.name,
+        pet.price,
+        pet.image_url,
+        pet.description,
+        linux.id,
+        now,
+        now
+      );
+    }
+    db.prepare(
+      "INSERT OR REPLACE INTO app_meta (key, value) VALUES ('initial_products_seeded', '1')"
+    ).run();
+  });
+
+  seedTx();
 }
 
 export function generateOrderCode(): string {
