@@ -1,0 +1,6 @@
+{
+  "name": "Petsgo",
+  "description": "A soft pastel Adopt Me pet marketplace with real-time order tracking, owner studio management, and live notifications.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
